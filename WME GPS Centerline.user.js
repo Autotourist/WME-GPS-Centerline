@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME GPS Centerline
 // @namespace    https://github.com/Autotourist/
-// @version      2026.12.10.4
+// @version      2026.12.10.6
 // @license      GPL-3.0-or-later
 // @description  Draws smooth striped centerlines along the densest GPS point streams for selected or visible WME segments
 // @author       Autotourist
@@ -31,9 +31,9 @@
     const MIN_TURNING_RADIUS_M = 4.5;
 
     // Пороги точности (ниже них линия считается сомнительной)
-    const CONFIDENT_MIN_COVERAGE = 0.35; // мин. 35% длины сегмента с реальными точками GPS
-    const CONFIDENT_MIN_SLICES = 2;      // мин. 2 валидных среза
-    const CONFIDENT_MIN_AVG_DENSITY = 5; // мин. средняя плотность пикселей в пике
+    const CONFIDENT_MIN_COVERAGE = 0.25;    // мин. 25% длины сегмента с реальными точками GPS
+    const CONFIDENT_MIN_SLICES = 2;         // мин. 2 валидных среза
+    const CONFIDENT_MIN_AVG_DENSITY = 2.8;  // мин. средняя плотность пикселей в пике
 
     // Параметры умной стыковки перекрёстков и колец
     const MAX_SNAP_DIST_M = 6.5;
@@ -50,12 +50,15 @@
     let isRunning = false;
     let lastRenderedData = null; // { two: [...], avg: [...] } для мгновенного переключения режима
     let detectedBaseUrl = localStorage.getItem(STORAGE_BASE_URL_KEY) || null;
+    let toastTimer = null;
     const tileCache = new Map(); // url -> { width, height, data }
 
     // --- Локализация (RU / EN) ---
     const isRu = (navigator.language || navigator.userLanguage || 'en').toLowerCase().startsWith('ru');
     const L = isRu ? {
-        ready: 'Готов',
+        ready: 'Готов к работе',
+        secDisplay: 'Отображение (сразу)',
+        secAnalysis: 'Параметры анализа',
         corridor: 'Коридор поиска:',
         smoothing: 'Сглаживание:',
         lineWidth: 'Толщина линий:',
@@ -69,25 +72,30 @@
         includeExtraRoads: 'Вкл. грунтовки, частные и парковки',
         showDoubtful: 'Показывать сомнительные линии',
         btnClear: 'Очистить',
+        resetTitle: 'Сбросить настройки по умолчанию',
+        resetDone: 'Настройки сброшены',
         dirLine: 'Направленные (→)',
         avg: 'Усреднённая (↔)',
         calibration: 'Калибровка цвета GPS',
         hueOffset: 'Сдвиг Hue:',
         hueTol: 'Допуск Hue (±):',
         hueInvert: 'Инвертировать круг цветов',
-        cleared: 'Очищено',
-        errSelect: 'Выберите сегмент(ы)!',
-        errGps: 'Включите GPS и сдвиньте карту',
-        errZoom: `Приблизьте карту (зум ≥ ${MIN_AUTOSCAN_ZOOM})`,
-        errNoVisibleSegs: 'Нет подходящих дорог на экране',
-        errRateLimit: 'Лимит запросов Waze (429). Подождите',
-        loadingTiles: (done, total) => `Загрузка: ${done}/${total}...`,
-        errTiles: 'Ошибка загрузки тайлов',
-        analyzing: 'Анализ потоков...',
-        done: (n, hidden) => hidden > 0 ? `Готово: ${n} (скрыто: ${hidden})` : `Готово (линий: ${n})`,
-        notFound: 'Потоки не найдены'
+        cleared: 'Линии очищены',
+        errSelect: 'Выберите один или несколько последовательных сегментов!',
+        errGps: 'Включите слой GPS в WME и слегка сдвиньте карту',
+        errZoom: `Приблизьте карту для авто-скана (нужен зум ≥ ${MIN_AUTOSCAN_ZOOM})`,
+        errNoVisibleSegs: 'На экране нет подходящих дорог для сканирования',
+        errRateLimit: 'Лимит запросов Waze (429). Подождите минуту',
+        warnDisconnected: (skipped) => `Выбраны несвязанные сегменты (пропущено: ${skipped}). Построена только первая непрерывная цепочка.`,
+        loadingTiles: (done, total) => `Загрузка тайлов: ${done} из ${total}...`,
+        errTiles: 'Не удалось загрузить тайлы GPS',
+        analyzing: 'Анализ потоков GPS...',
+        done: (n, hidden) => hidden > 0 ? `Построено: ${n} (сомнительных скрыто: ${hidden})` : `Готово! Построено линий: ${n}`,
+        notFound: 'Потоки GPS не найдены в выбранном коридоре'
     } : {
         ready: 'Ready',
+        secDisplay: 'Display (real-time)',
+        secAnalysis: 'Analysis parameters',
         corridor: 'Search corridor:',
         smoothing: 'Smoothing:',
         lineWidth: 'Line width:',
@@ -101,28 +109,30 @@
         includeExtraRoads: 'Include dirt, private & parking',
         showDoubtful: 'Show doubtful lines',
         btnClear: 'Clear',
+        resetTitle: 'Reset settings to defaults',
+        resetDone: 'Settings reset to defaults',
         dirLine: 'Directional (→)',
         avg: 'Averaged (↔)',
         calibration: 'GPS Color Calibration',
         hueOffset: 'Hue offset:',
         hueTol: 'Hue tolerance (±):',
         hueInvert: 'Invert color wheel',
-        cleared: 'Cleared',
-        errSelect: 'Select segment(s)!',
-        errGps: 'Enable GPS & pan map',
-        errZoom: `Zoom in (zoom ≥ ${MIN_AUTOSCAN_ZOOM})`,
-        errNoVisibleSegs: 'No drivable roads on screen',
-        errRateLimit: 'Waze rate limit (429). Please wait',
-        loadingTiles: (done, total) => `Loading: ${done}/${total}...`,
-        errTiles: 'Tile load error',
-        analyzing: 'Analyzing streams...',
-        done: (n, hidden) => hidden > 0 ? `Done: ${n} (hidden: ${hidden})` : `Done (lines: ${n})`,
-        notFound: 'No streams found'
+        cleared: 'Lines cleared',
+        errSelect: 'Select one or more connected segments!',
+        errGps: 'Enable the GPS layer in WME and pan the map slightly',
+        errZoom: `Zoom in for Auto-scan (zoom ≥ ${MIN_AUTOSCAN_ZOOM} required)`,
+        errNoVisibleSegs: 'No drivable roads found on screen',
+        errRateLimit: 'Waze rate limit (429). Please wait a moment',
+        warnDisconnected: (skipped) => `Disconnected segments selected (skipped: ${skipped}). Only the first continuous chain was built.`,
+        loadingTiles: (done, total) => `Loading tiles: ${done} / ${total}...`,
+        errTiles: 'Failed to load GPS tiles',
+        analyzing: 'Analyzing GPS streams...',
+        done: (n, hidden) => hidden > 0 ? `Built: ${n} (doubtful hidden: ${hidden})` : `Done! Lines built: ${n}`,
+        notFound: 'No GPS streams found in the search corridor'
     };
 
-    // Настройки по умолчанию
-    const settings = {
-        corridorMeters: 10,
+    const DEFAULT_SETTINGS = {
+        corridorMeters: 7,
         smoothMeters: 50,
         lineWidth: 9,
         twoWayMode: 'two',
@@ -134,6 +144,8 @@
         hueInvert: false,
         minDensity: 2
     };
+
+    const settings = { ...DEFAULT_SETTINGS };
 
     // --- Загрузка и сохранение настроек в localStorage ---
     function loadSettings() {
@@ -167,6 +179,107 @@
                 hueInvert: settings.hueInvert
             }));
         } catch (e) {}
+    }
+
+    // --- Всплывающие уведомления поверх карты (Toast) ---
+    function showToast(message, type = 'info', durationMs = 4500) {
+        let container = document.getElementById('gps-cl-toast-container');
+        if (!container) {
+            container = document.createElement('div');
+            container.id = 'gps-cl-toast-container';
+            Object.assign(container.style, {
+                position: 'fixed',
+                top: '62px',
+                left: '50%',
+                transform: 'translateX(-50%)',
+                zIndex: '100000',
+                pointerEvents: 'none',
+                maxWidth: '460px',
+                width: 'calc(100% - 40px)',
+                display: 'flex',
+                justifyContent: 'center'
+            });
+            document.body.appendChild(container);
+        }
+
+        const themes = {
+            error:   { bg: '#d93025', icon: '⛔' },
+            warning: { bg: '#e37400', icon: '⚠️' },
+            success: { bg: '#188038', icon: '✅' },
+            info:    { bg: '#1a73e8', icon: 'ℹ️' }
+        };
+        const t = themes[type] || themes.info;
+
+        container.innerHTML = '';
+        const toast = document.createElement('div');
+        Object.assign(toast.style, {
+            background: t.bg,
+            color: '#ffffff',
+            padding: '10px 16px',
+            borderRadius: '8px',
+            boxShadow: '0 4px 16px rgba(0, 0, 0, 0.35)',
+            fontSize: '13px',
+            fontWeight: '600',
+            lineHeight: '1.35',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            pointerEvents: 'auto',
+            cursor: 'pointer',
+            opacity: '0',
+            transform: 'translateY(-8px)',
+            transition: 'opacity 0.2s ease, transform 0.2s ease'
+        });
+        toast.innerHTML = `<span style="font-size:15px; flex-shrink:0;">${t.icon}</span><span>${message}</span>`;
+
+        const dismiss = () => {
+            toast.style.opacity = '0';
+            toast.style.transform = 'translateY(-8px)';
+            setTimeout(() => { if (toast.parentNode) toast.remove(); }, 220);
+        };
+        toast.addEventListener('click', dismiss);
+
+        container.appendChild(toast);
+        requestAnimationFrame(() => {
+            toast.style.opacity = '1';
+            toast.style.transform = 'translateY(0)';
+        });
+
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(dismiss, durationMs);
+    }
+
+    // --- Заметный статус-баннер с прогресс-баром в панели ---
+    function setStatus(text, type = 'neutral', progress = null) {
+        const banner = document.getElementById('gps-cl-status-banner');
+        const textEl = document.getElementById('gps-cl-status-text');
+        const iconEl = document.getElementById('gps-cl-status-icon');
+        const barEl = document.getElementById('gps-cl-progress-bar');
+        if (!banner || !textEl || !iconEl || !barEl) return;
+
+        const styles = {
+            neutral: { bg: '#f4f5f7', border: '#c1c7d0', color: '#42526e', icon: '•' },
+            info:    { bg: '#e8f0fe', border: '#1a73e8', color: '#174ea6', icon: '⏳' },
+            success: { bg: '#e6f4ea', border: '#188038', color: '#137333', icon: '✅' },
+            warning: { bg: '#fef7e0', border: '#e37400', color: '#b06000', icon: '⚠️' },
+            error:   { bg: '#fce8e6', border: '#d93025', color: '#c5221f', icon: '⛔' }
+        };
+        const s = styles[type] || styles.neutral;
+
+        banner.style.background = s.bg;
+        banner.style.borderLeftColor = s.border;
+        textEl.style.color = s.color;
+        iconEl.textContent = s.icon;
+        textEl.textContent = text;
+
+        if (typeof progress === 'number' && progress >= 0 && progress <= 1) {
+            barEl.style.display = 'block';
+            barEl.style.width = `${Math.round(progress * 100)}%`;
+            barEl.style.background = s.border;
+        } else {
+            barEl.style.display = 'none';
+            barEl.style.width = '0%';
+        }
     }
 
     // --- Перехват URL тайлов GPS в реальном времени ---
@@ -240,6 +353,27 @@
         btnAvg.style.fontWeight = !isTwo ? '600' : '400';
     }
 
+    function applySettingsToUI() {
+        const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+        const setChk = (id, val) => { const el = document.getElementById(id); if (el) el.checked = val; };
+        const setTxt = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+
+        setVal('gps-cl-corridor', settings.corridorMeters);
+        setTxt('gps-cl-corridor-val', `${settings.corridorMeters} ${L.meters}`);
+        setVal('gps-cl-smooth', settings.smoothMeters);
+        setTxt('gps-cl-smooth-val', `${settings.smoothMeters} ${L.meters}`);
+        setVal('gps-cl-width', settings.lineWidth);
+        setTxt('gps-cl-width-val', `${settings.lineWidth} ${L.px}`);
+        setChk('gps-cl-extra-roads', settings.includeExtraRoads);
+        setChk('gps-cl-show-doubtful', settings.showDoubtful);
+        setVal('gps-cl-offset', settings.hueOffset);
+        setTxt('gps-cl-offset-val', `${settings.hueOffset}°`);
+        setVal('gps-cl-tol', settings.hueTolerance);
+        setTxt('gps-cl-tol-val', `${settings.hueTolerance}°`);
+        setChk('gps-cl-invert', settings.hueInvert);
+        updateTwoWayToggleUI();
+    }
+
     // --- Интерфейс во вкладке скриптов WME ---
     async function initSidebarTab() {
         const { tabLabel, tabPane } = W.userscripts.registerSidebarTab('wme-gps-centerline');
@@ -248,65 +382,85 @@
 
         tabPane.innerHTML = `
             <div style="padding: 8px 4px; font-size: 12px; color: #3d3d3d;">
+                <!-- Шапка -->
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid #e0e0e0;">
                     <span style="font-weight:700; font-size:13px;">GPS Centerline</span>
-                    <span id="gps-cl-status" style="font-size:11px; color:#666;">${L.ready}</span>
+                    <button id="gps-cl-reset" type="button" title="${L.resetTitle}" style="background:none; border:1px solid #d0d0d0; border-radius:4px; padding:2px 6px; font-size:11px; color:#555; cursor:pointer;">↺</button>
                 </div>
 
-                <div style="margin-bottom:10px;">
-                    <label style="display:flex; justify-content:space-between; margin-bottom:4px; font-weight:500;">
-                        <span>${L.corridor}</span>
-                        <b id="gps-cl-corridor-val">${settings.corridorMeters} ${L.meters}</b>
-                    </label>
-                    <input id="gps-cl-corridor" type="range" min="3" max="40" step="1" value="${settings.corridorMeters}" style="width:100%; cursor:pointer;">
-                </div>
-
-                <div style="margin-bottom:10px;">
-                    <label style="display:flex; justify-content:space-between; margin-bottom:4px; font-weight:500;">
-                        <span>${L.smoothing}</span>
-                        <b id="gps-cl-smooth-val">${settings.smoothMeters} ${L.meters}</b>
-                    </label>
-                    <input id="gps-cl-smooth" type="range" min="5" max="50" step="5" value="${settings.smoothMeters}" style="width:100%; cursor:pointer;">
-                </div>
-
-                <div style="margin-bottom:10px;">
-                    <label style="display:flex; justify-content:space-between; margin-bottom:4px; font-weight:500;">
-                        <span>${L.lineWidth}</span>
-                        <b id="gps-cl-width-val">${settings.lineWidth} ${L.px}</b>
-                    </label>
-                    <input id="gps-cl-width" type="range" min="2" max="12" step="1" value="${settings.lineWidth}" style="width:100%; cursor:pointer;">
-                </div>
-
-                <div style="margin-bottom:12px;">
-                    <label style="display:block; margin-bottom:4px; font-weight:500;">${L.twoWayMode}</label>
-                    <div style="display:flex; border:1px solid #ccc; border-radius:4px; overflow:hidden; background:#f2f2f2;">
-                        <button type="button" id="gps-cl-mode-two" style="flex:1; padding:6px 4px; border:none; border-right:1px solid #ccc; font-size:11px; cursor:pointer; transition:background 0.15s, color 0.15s;">${L.modeTwo}</button>
-                        <button type="button" id="gps-cl-mode-avg" style="flex:1; padding:6px 4px; border:none; font-size:11px; cursor:pointer; transition:background 0.15s, color 0.15s;">${L.modeAvg}</button>
+                <!-- Блок 1: Основные действия -->
+                <div style="margin-bottom:8px;">
+                    <div style="display:flex; gap:6px; margin-bottom:6px;">
+                        <button id="gps-cl-run" style="flex:1; padding:8px; background:#0099ff; color:#fff; border:none; border-radius:5px; cursor:pointer; font-weight:600; font-size:12px; transition:opacity 0.15s, background 0.15s;">${L.btnRun}</button>
+                        <button id="gps-cl-clear" style="padding:8px 12px; background:#e8e8e8; color:#333; border:1px solid #ccc; border-radius:5px; cursor:pointer; font-weight:500; font-size:12px;">${L.btnClear}</button>
                     </div>
-                </div>
-
-                <div style="display:flex; gap:6px; margin-bottom:6px;">
-                    <button id="gps-cl-run" style="flex:1; padding:7px; background:#0099ff; color:#fff; border:none; border-radius:4px; cursor:pointer; font-weight:600; transition:opacity 0.15s, background 0.15s;">${L.btnRun}</button>
-                    <button id="gps-cl-clear" style="padding:7px 12px; background:#e8e8e8; color:#333; border:1px solid #ccc; border-radius:4px; cursor:pointer; font-weight:500;">${L.btnClear}</button>
-                </div>
-
-                <div style="margin-bottom:10px;">
-                    <button id="gps-cl-autoscan" style="width:100%; padding:7px; background:#1e8e3e; color:#fff; border:none; border-radius:4px; cursor:pointer; font-weight:600; transition:opacity 0.15s, background 0.15s;">${L.btnAutoScan}</button>
+                    <button id="gps-cl-autoscan" style="width:100%; padding:8px; background:#1e8e3e; color:#fff; border:none; border-radius:5px; cursor:pointer; font-weight:600; font-size:12px; transition:opacity 0.15s, background 0.15s;">${L.btnAutoScan}</button>
                     <label style="display:flex; align-items:center; gap:6px; margin-top:6px; font-size:11px; color:#555; cursor:pointer; user-select:none;">
                         <input id="gps-cl-extra-roads" type="checkbox" ${settings.includeExtraRoads ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span>${L.includeExtraRoads}</span>
                     </label>
-                    <label style="display:flex; align-items:center; gap:6px; margin-top:5px; font-size:11px; color:#555; cursor:pointer; user-select:none;">
+                </div>
+
+                <!-- Статус-баннер + прогресс -->
+                <div id="gps-cl-status-banner" style="position:relative; overflow:hidden; margin-bottom:12px; padding:7px 9px; border-radius:5px; border-left:4px solid #c1c7d0; background:#f4f5f7; display:flex; align-items:flex-start; gap:6px; font-size:11.5px; line-height:1.35;">
+                    <span id="gps-cl-status-icon" style="flex-shrink:0;">•</span>
+                    <span id="gps-cl-status-text" style="color:#42526e; font-weight:500; word-break:break-word;">${L.ready}</span>
+                    <div id="gps-cl-progress-bar" style="display:none; position:absolute; left:0; bottom:0; height:3px; width:0%; background:#1a73e8; transition:width 0.15s;"></div>
+                </div>
+
+                <!-- Блок 2: Отображение в реальном времени -->
+                <div style="background:#f8f9fa; border:1px solid #e4e6e8; border-radius:6px; padding:8px; margin-bottom:10px;">
+                    <div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.4px; color:#777; margin-bottom:8px;">${L.secDisplay}</div>
+
+                    <div style="margin-bottom:8px;">
+                        <label style="display:block; margin-bottom:4px; font-weight:500;">${L.twoWayMode}</label>
+                        <div style="display:flex; border:1px solid #ccc; border-radius:4px; overflow:hidden; background:#f2f2f2;">
+                            <button type="button" id="gps-cl-mode-two" style="flex:1; padding:6px 4px; border:none; border-right:1px solid #ccc; font-size:11px; cursor:pointer; transition:background 0.15s, color 0.15s;">${L.modeTwo}</button>
+                            <button type="button" id="gps-cl-mode-avg" style="flex:1; padding:6px 4px; border:none; font-size:11px; cursor:pointer; transition:background 0.15s, color 0.15s;">${L.modeAvg}</button>
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom:8px;">
+                        <label style="display:flex; justify-content:space-between; margin-bottom:3px; font-weight:500;">
+                            <span>${L.lineWidth}</span>
+                            <b id="gps-cl-width-val">${settings.lineWidth} ${L.px}</b>
+                        </label>
+                        <input id="gps-cl-width" type="range" min="2" max="12" step="1" value="${settings.lineWidth}" style="width:100%; cursor:pointer;">
+                    </div>
+
+                    <label style="display:flex; align-items:center; gap:6px; margin-bottom:8px; font-size:11px; color:#444; cursor:pointer; user-select:none;">
                         <input id="gps-cl-show-doubtful" type="checkbox" ${settings.showDoubtful ? 'checked' : ''} style="margin:0; cursor:pointer;">
                         <span>${L.showDoubtful}</span>
                     </label>
+
+                    <div style="font-size:11px; color:#555; display:flex; flex-wrap:wrap; gap:10px; padding-top:6px; border-top:1px solid #e4e6e8;">
+                        <span><span style="color:#0055ff; font-size:13px;">■</span> ${L.dirLine}</span>
+                        <span><span style="color:#ff3b00; font-size:13px;">■</span> ${L.avg}</span>
+                    </div>
                 </div>
 
-                <div style="font-size:11px; color:#555; margin-bottom:10px; display:flex; flex-wrap:wrap; gap:10px; background:#f5f5f5; padding:6px 8px; border-radius:4px;">
-                    <span><span style="color:#0055ff; font-size:13px;">■</span> ${L.dirLine}</span>
-                    <span><span style="color:#ff3b00; font-size:13px;">■</span> ${L.avg}</span>
+                <!-- Блок 3: Параметры анализа -->
+                <div style="background:#f8f9fa; border:1px solid #e4e6e8; border-radius:6px; padding:8px; margin-bottom:10px;">
+                    <div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.4px; color:#777; margin-bottom:8px;">${L.secAnalysis}</div>
+
+                    <div style="margin-bottom:8px;">
+                        <label style="display:flex; justify-content:space-between; margin-bottom:3px; font-weight:500;">
+                            <span>${L.corridor}</span>
+                            <b id="gps-cl-corridor-val">${settings.corridorMeters} ${L.meters}</b>
+                        </label>
+                        <input id="gps-cl-corridor" type="range" min="3" max="40" step="1" value="${settings.corridorMeters}" style="width:100%; cursor:pointer;">
+                    </div>
+
+                    <div>
+                        <label style="display:flex; justify-content:space-between; margin-bottom:3px; font-weight:500;">
+                            <span>${L.smoothing}</span>
+                            <b id="gps-cl-smooth-val">${settings.smoothMeters} ${L.meters}</b>
+                        </label>
+                        <input id="gps-cl-smooth" type="range" min="5" max="50" step="5" value="${settings.smoothMeters}" style="width:100%; cursor:pointer;">
+                    </div>
                 </div>
 
+                <!-- Блок 4: Калибровка -->
                 <details style="font-size:11px; color:#555; border-top:1px solid #e0e0e0; padding-top:8px;">
                     <summary style="cursor:pointer; outline:none; font-weight:600;">${L.calibration}</summary>
                     <div style="margin-top:8px;">
@@ -349,6 +503,16 @@
 
         tabPane.querySelector('#gps-cl-mode-two').addEventListener('click', () => setTwoWayMode('two'));
         tabPane.querySelector('#gps-cl-mode-avg').addEventListener('click', () => setTwoWayMode('avg'));
+
+        tabPane.querySelector('#gps-cl-reset').addEventListener('click', () => {
+            Object.assign(settings, DEFAULT_SETTINGS);
+            saveSettings();
+            applySettingsToUI();
+            updateLayerThickness();
+            if (!isRunning && lastRenderedData) renderCurrentMode();
+            setStatus(L.resetDone, 'info');
+            showToast(L.resetDone, 'info', 2500);
+        });
 
         tabPane.querySelector('#gps-cl-corridor').addEventListener('input', (e) => {
             settings.corridorMeters = parseInt(e.target.value, 10);
@@ -397,7 +561,7 @@
         tabPane.querySelector('#gps-cl-clear').addEventListener('click', () => {
             lastRenderedData = null;
             clearVectorLayer();
-            setStatus(L.cleared);
+            setStatus(L.cleared, 'neutral');
         });
     }
 
@@ -470,7 +634,7 @@
         vectorLayer.redraw();
     }
 
-    function renderCurrentMode() {
+    function renderCurrentMode(warningMsg = null) {
         clearVectorLayer();
         if (!lastRenderedData) return;
 
@@ -489,14 +653,15 @@
 
         vectorLayer.setZIndex(9999);
         vectorLayer.redraw();
-        setStatus(drawn > 0 || hidden > 0 ? L.done(drawn, hidden) : L.notFound, drawn === 0 && hidden === 0);
-    }
 
-    function setStatus(text, isError = false) {
-        const el = document.getElementById('gps-cl-status');
-        if (el) {
-            el.textContent = text;
-            el.style.color = isError ? '#d93025' : '#188038';
+        if (drawn === 0 && hidden === 0) {
+            setStatus(L.notFound, 'warning');
+            showToast(L.notFound, 'warning');
+        } else if (warningMsg) {
+            setStatus(warningMsg, 'warning');
+            showToast(warningMsg, 'warning', 5500);
+        } else {
+            setStatus(L.done(drawn, hidden), 'success');
         }
     }
 
@@ -700,7 +865,9 @@
                 .filter(obj => obj && obj.type === 'segment');
         }
 
-        return orderSegmentsList(selected);
+        const chain = orderSegmentsList(selected);
+        const skippedCount = Math.max(0, selected.length - chain.length);
+        return { chain, skippedCount };
     }
 
     function getAllModelSegments() {
@@ -872,7 +1039,6 @@
         };
     }
 
-    // --- Оценка надёжности линии по покрытию и плотности GPS ---
     function evaluateDoubtful(validCount, totalCount, densitySum) {
         if (validCount < CONFIDENT_MIN_SLICES) return true;
         const coverage = totalCount > 0 ? (validCount / totalCount) : 0;
@@ -882,7 +1048,6 @@
         return false;
     }
 
-    // --- Заполнение пропусков с расчётом метрик надёжности ---
     function extractValidRuns(slices, isClosedLoop = false) {
         if (isClosedLoop) {
             const validIdx = [];
@@ -1359,7 +1524,7 @@
                         const sy = cy + ny * latOffset + uy * lonOffset;
 
                         const hsv = getPixelHsvAt(sx, sy);
-                        if (!hsv || hsv.s < 0.25 || hsv.v < 0.25) continue;
+                        if (!hsv || hsv.s < 0.25 || hsv.v < 0.18) continue;
 
                         if (sub.fwdAllowed && angleDiff(hsv.h, hueFwd) <= settings.hueTolerance) {
                             densityFwd[k] += 1;
@@ -1472,37 +1637,59 @@
             });
         }
 
-        // 2. Вариант «Одна усреднённая линия» (для двусторонних дорог)
+        // 2. Вариант «Одна усреднённая линия» (усредняются ТОЛЬКО двусторонние участки)
         let linesAvg = [];
         if (!isClosedLoop && hasTwoWay) {
             const fwdMap = new Map();
             const revMap = new Map();
-            fwdRuns.forEach(r => r.samples.forEach((s, idx) => fwdMap.set(r.startIndex + idx, { sample: s, isDoubtful: r.isDoubtful })));
-            revRuns.forEach(r => r.samples.forEach((s, idx) => revMap.set(r.startIndex + idx, { sample: s, isDoubtful: r.isDoubtful })));
+            fwdRuns.forEach(r => r.samples.forEach((s, idx) => fwdMap.set(r.startIndex + idx, s)));
+            revRuns.forEach(r => r.samples.forEach((s, idx) => revMap.set(r.startIndex + idx, s)));
 
-            const avgSlices = allSlicesFwd.map((base, idx) => {
+            const avgSlices = [];
+            const oneWayFwdSlices = [];
+            const oneWayRevSlices = [];
+
+            for (let idx = 0; idx < totalSlices; idx++) {
                 const rawF = allSlicesFwd[idx];
                 const rawR = allSlicesRev[idx];
-                const f = fwdMap.get(idx);
-                const r = revMap.get(idx);
-                const combinedDensity = (rawF.density || 0) + (rawR.density || 0);
-                const hasRaw = (rawF.offset !== null) || (rawR.offset !== null);
+                const isTwoWaySlice = rawF.allowed && rawR.allowed;
 
-                if (f && r) {
-                    return { ...base, offset: (f.sample.offset + r.sample.offset) / 2, density: hasRaw ? combinedDensity : 0, hasRaw, allowed: true };
+                if (isTwoWaySlice) {
+                    const f = fwdMap.get(idx);
+                    const r = revMap.get(idx);
+                    const combinedDensity = (rawF.density || 0) + (rawR.density || 0);
+                    const hasRaw = (rawF.offset !== null) || (rawR.offset !== null);
+                    let offset = null;
+                    if (f && r) offset = (f.offset + r.offset) / 2;
+                    else if (f) offset = f.offset;
+                    else if (r) offset = r.offset;
+
+                    avgSlices.push({
+                        cx: rawF.cx, cy: rawF.cy, nx: rawF.nx, ny: rawF.ny,
+                        offset,
+                        density: hasRaw ? combinedDensity : 0,
+                        hasRaw,
+                        allowed: true
+                    });
+                    oneWayFwdSlices.push({ ...rawF, offset: null, allowed: false });
+                    oneWayRevSlices.push({ ...rawR, offset: null, allowed: false });
+                } else if (rawF.allowed) {
+                    avgSlices.push({ cx: rawF.cx, cy: rawF.cy, nx: rawF.nx, ny: rawF.ny, offset: null, density: 0, hasRaw: false, allowed: false });
+                    oneWayFwdSlices.push({ ...rawF, allowed: true });
+                    oneWayRevSlices.push({ ...rawR, offset: null, allowed: false });
+                } else if (rawR.allowed) {
+                    avgSlices.push({ cx: rawR.cx, cy: rawR.cy, nx: rawR.nx, ny: rawR.ny, offset: null, density: 0, hasRaw: false, allowed: false });
+                    oneWayFwdSlices.push({ ...rawF, offset: null, allowed: false });
+                    oneWayRevSlices.push({ ...rawR, allowed: true });
+                } else {
+                    avgSlices.push({ cx: rawF.cx, cy: rawF.cy, nx: rawF.nx, ny: rawF.ny, offset: null, density: 0, hasRaw: false, allowed: false });
+                    oneWayFwdSlices.push({ ...rawF, offset: null, allowed: false });
+                    oneWayRevSlices.push({ ...rawR, offset: null, allowed: false });
                 }
-                if (f) {
-                    return { ...base, offset: f.sample.offset, density: hasRaw ? combinedDensity : 0, hasRaw, allowed: true };
-                }
-                if (r) {
-                    return { ...base, offset: r.sample.offset, density: hasRaw ? combinedDensity : 0, hasRaw, allowed: true };
-                }
-                return { ...base, offset: null, density: 0, hasRaw: false, allowed: false };
-            });
+            }
 
             const avgRuns = extractValidRuns(avgSlices, false);
             for (const run of avgRuns) {
-                // Считаем надёжность по реальным сырым точкам обеих сторон
                 let rawValid = 0;
                 let rawDensitySum = 0;
                 for (const s of run.samples) {
@@ -1527,6 +1714,40 @@
                     endNodeID: isFullEnd ? chainEndNodeID : null
                 });
             }
+
+            const owFwdRuns = extractValidRuns(oneWayFwdSlices, false);
+            for (const run of owFwdRuns) {
+                const isFullStart = run.startIndex === 0;
+                const isFullEnd = (run.startIndex + run.samples.length) === totalSlices;
+                linesAvg.push({
+                    points: buildPoints(run.samples),
+                    color1: '#ffffff',
+                    color2: '#0055ff',
+                    withArrows: true,
+                    canSnap: !run.isDoubtful,
+                    isRoundabout: false,
+                    isDoubtful: run.isDoubtful,
+                    startNodeID: isFullStart ? chainStartNodeID : null,
+                    endNodeID: isFullEnd ? chainEndNodeID : null
+                });
+            }
+
+            const owRevRuns = extractValidRuns(oneWayRevSlices, false);
+            for (const run of owRevRuns) {
+                const isFullStart = run.startIndex === 0;
+                const isFullEnd = (run.startIndex + run.samples.length) === totalSlices;
+                linesAvg.push({
+                    points: buildPoints(run.samples).reverse(),
+                    color1: '#ffffff',
+                    color2: '#0055ff',
+                    withArrows: true,
+                    canSnap: !run.isDoubtful,
+                    isRoundabout: false,
+                    isDoubtful: run.isDoubtful,
+                    startNodeID: isFullEnd ? chainEndNodeID : null,
+                    endNodeID: isFullStart ? chainStartNodeID : null
+                });
+            }
         } else {
             linesAvg = linesTwo.map(cloneLine);
         }
@@ -1545,15 +1766,17 @@
             lastRenderedData = null;
             clearVectorLayer();
 
-            const chain = getOrderedSegments();
+            const { chain, skippedCount } = getOrderedSegments();
             if (chain.length === 0) {
-                setStatus(L.errSelect, true);
+                setStatus(L.errSelect, 'error');
+                showToast(L.errSelect, 'error');
                 return;
             }
 
             const tileConfig = detectGpsTileConfig();
             if (!tileConfig) {
-                setStatus(L.errGps, true);
+                setStatus(L.errGps, 'error');
+                showToast(L.errGps, 'error');
                 return;
             }
 
@@ -1575,24 +1798,27 @@
                 tileConfig.zoom, tileConfig.baseUrl
             );
 
-            setStatus(L.loadingTiles(0, tilesToFetch.length));
+            setStatus(L.loadingTiles(0, tilesToFetch.length), 'info', 0);
             const { loadedTiles, rateLimited } = await loadTilesThrottled(tilesToFetch, (done, total) => {
-                setStatus(L.loadingTiles(done, total));
+                setStatus(L.loadingTiles(done, total), 'info', done / total);
             });
 
             if (rateLimited) {
-                setStatus(L.errRateLimit, true);
+                setStatus(L.errRateLimit, 'error');
+                showToast(L.errRateLimit, 'error', 6000);
                 return;
             }
             if (loadedTiles.length === 0) {
-                setStatus(L.errTiles, true);
+                setStatus(L.errTiles, 'error');
+                showToast(L.errTiles, 'error');
                 return;
             }
 
-            setStatus(L.analyzing);
+            setStatus(L.analyzing, 'info', 1);
             const closedLoop = isChainClosedLoop(chain);
             lastRenderedData = computeChainLines(chain, loadedTiles, closedLoop);
-            renderCurrentMode();
+            const warnMsg = skippedCount > 0 ? L.warnDisconnected(skippedCount) : null;
+            renderCurrentMode(warnMsg);
         } finally {
             isRunning = false;
             setActionButtonsDisabled(false);
@@ -1612,23 +1838,27 @@
 
             const tileConfig = detectGpsTileConfig();
             if (!tileConfig) {
-                setStatus(L.errGps, true);
+                setStatus(L.errGps, 'error');
+                showToast(L.errGps, 'error');
                 return;
             }
             if (tileConfig.zoom < MIN_AUTOSCAN_ZOOM) {
-                setStatus(L.errZoom, true);
+                setStatus(L.errZoom, 'warning');
+                showToast(L.errZoom, 'warning');
                 return;
             }
 
             const extent = getMapExtent3857();
             if (!extent) {
-                setStatus(L.errGps, true);
+                setStatus(L.errGps, 'error');
+                showToast(L.errGps, 'error');
                 return;
             }
 
             const visibleSegs = getVisibleDrivableSegments(extent);
             if (visibleSegs.length === 0) {
-                setStatus(L.errNoVisibleSegs, true);
+                setStatus(L.errNoVisibleSegs, 'warning');
+                showToast(L.errNoVisibleSegs, 'warning');
                 return;
             }
 
@@ -1637,21 +1867,23 @@
                 tileConfig.zoom, tileConfig.baseUrl
             );
 
-            setStatus(L.loadingTiles(0, tilesToFetch.length));
+            setStatus(L.loadingTiles(0, tilesToFetch.length), 'info', 0);
             const { loadedTiles, rateLimited } = await loadTilesThrottled(tilesToFetch, (done, total) => {
-                setStatus(L.loadingTiles(done, total));
+                setStatus(L.loadingTiles(done, total), 'info', done / total);
             });
 
             if (rateLimited) {
-                setStatus(L.errRateLimit, true);
+                setStatus(L.errRateLimit, 'error');
+                showToast(L.errRateLimit, 'error', 6000);
                 return;
             }
             if (loadedTiles.length === 0) {
-                setStatus(L.errTiles, true);
+                setStatus(L.errTiles, 'error');
+                showToast(L.errTiles, 'error');
                 return;
             }
 
-            setStatus(L.analyzing);
+            setStatus(L.analyzing, 'info', 1);
             const allLinesTwo = [];
             const allLinesAvg = [];
             const normalSegs = [];
@@ -1777,7 +2009,6 @@
         const w = settings.lineWidth;
 
         if (isDoubtful) {
-            // Сомнительные линии рисуются полупрозрачным пунктиром
             features.push(new OpenLayers.Feature.Vector(createLineGeometry(points), { role: 'border' }, {
                 strokeColor: '#000000',
                 strokeWidth: w + 2,
