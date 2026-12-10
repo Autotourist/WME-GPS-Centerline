@@ -14,6 +14,13 @@
 > * All lines are generated **strictly from Waze GPS point data** (color-coded directional arrows).
 > * On roads with **insufficient GPS points** (low traffic, new roads, or GPS signal reflections in dense urban areas), the generated line may be inaccurate or shifted. In such cases, **always rely on satellite or aerial imagery** instead.
 
+### 📥 Installation
+
+1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
+2. Click the button below to install the script from Greasy Fork:
+
+[![Install from Greasy Fork](https://img.shields.io/badge/Install%20from-Greasy%20Fork-670000?style=for-the-badge&logo=greasyfork&logoColor=white)](https://greasyfork.org/en/scripts/610211-wme-gps-centerline)
+
 ---
 
 ### ✨ Key Features & Advantages
@@ -104,6 +111,13 @@
 > * Скрипт предназначен **исключительно** для помощи редакторам в точном расположении сегментов на карте ради более качественной навигации в приложении Waze.
 > * Все линии строятся **исключительно по точкам GPS** (цветным направленным стрелкам Waze).
 > * При **недостаточном количестве меток GPS** (мало проездов, новая дорога или переотражение сигнала от высоких зданий) линия может отображаться неточно или со смещением. В таких случаях **всегда ориентируйтесь на спутниковую или аэросъёмку**.
+
+### 📥 Установка
+
+1. Установите менеджер пользовательских скриптов, например [Tampermonkey](https://www.tampermonkey.net/) или [Violentmonkey](https://violentmonkey.github.io/).
+2. Нажмите на кнопку ниже, чтобы установить скрипт с Greasy Fork:
+
+[![Установить с Greasy Fork](https://img.shields.io/badge/Установить%20с-Greasy%20Fork-670000?style=for-the-badge&logo=greasyfork&logoColor=white)](https://greasyfork.org/ru/scripts/610211-wme-gps-centerline)
 
 ---
 
