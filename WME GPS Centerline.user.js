@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME GPS Centerline
 // @namespace    https://github.com/Autotourist/
-// @version      2026.12.10.6
+// @version      2026.12.11.1
 // @license      GPL-3.0-or-later
 // @description  Draws smooth striped centerlines along the densest GPS point streams for selected or visible WME segments
 // @author       Autotourist
@@ -35,10 +35,11 @@
     const CONFIDENT_MIN_SLICES = 2;         // мин. 2 валидных среза
     const CONFIDENT_MIN_AVG_DENSITY = 2.8;  // мин. средняя плотность пикселей в пике
 
-    // Параметры умной стыковки перекрёстков и колец
+    // Параметры умной стыковки перекрёстков, колец и склейки авто-скана
     const MAX_SNAP_DIST_M = 6.5;
     const MAX_RB_SNAP_DIST_M = 20.0;
     const SNAP_BLEND_LEN_M = 18.0;
+    const MAX_CHAIN_TURN_ANGLE_DEG = 40;
 
     // Типы дорог для авто-скана:
     // Основные: 1=Street, 2=Primary, 3=Freeway, 4=Ramp, 6=Major Hwy, 7=Minor Hwy
@@ -1032,6 +1033,217 @@
         return (h + settings.hueOffset + 360) % 360;
     }
 
+    function getPixelHsvFromTiles(loadedTiles, x, y) {
+        for (const t of loadedTiles) {
+            if (x >= t.bounds.left && x <= t.bounds.right && y >= t.bounds.bottom && y <= t.bounds.top) {
+                const px = Math.floor(((x - t.bounds.left) / (t.bounds.right - t.bounds.left)) * t.width);
+                const py = Math.floor(((t.bounds.top - y) / (t.bounds.top - t.bounds.bottom)) * t.height);
+                if (px < 0 || px >= t.width || py < 0 || py >= t.height) return null;
+                const idx = (py * t.width + px) * 4;
+                const a = t.data[idx + 3];
+                if (a < 80) return null;
+                return rgbToHsv(t.data[idx], t.data[idx + 1], t.data[idx + 2]);
+            }
+        }
+        return null;
+    }
+
+    // --- Гибридная склейка сегментов в непрерывные цепочки для авто-скана ---
+    function getSegmentExitVector(seg, atFromNode) {
+        const geom = seg.getOLGeometry ? seg.getOLGeometry() : seg.geometry;
+        const pts = geom.components;
+        if (!pts || pts.length < 2) return null;
+
+        let dx = 0, dy = 0;
+        if (atFromNode) {
+            for (let i = 1; i < pts.length; i++) {
+                dx = pts[i].x - pts[0].x;
+                dy = pts[i].y - pts[0].y;
+                if (Math.hypot(dx, dy) >= 2.0 || i === pts.length - 1) break;
+            }
+        } else {
+            const last = pts.length - 1;
+            for (let i = last - 1; i >= 0; i--) {
+                dx = pts[i].x - pts[last].x;
+                dy = pts[i].y - pts[last].y;
+                if (Math.hypot(dx, dy) >= 2.0 || i === 0) break;
+            }
+        }
+
+        const len = Math.hypot(dx, dy);
+        return len > 1e-3 ? { x: dx / len, y: dy / len } : null;
+    }
+
+    function estimateEndGpsDensity(seg, atFromNode, loadedTiles) {
+        const geom = seg.getOLGeometry ? seg.getOLGeometry() : seg.geometry;
+        const pts = geom.components;
+        if (!pts || pts.length < 2) return 0;
+
+        const pStart = atFromNode ? pts[0] : pts[pts.length - 1];
+        const vec = getSegmentExitVector(seg, atFromNode);
+        if (!vec) return 0;
+
+        const ux = vec.x;
+        const uy = vec.y;
+        const nx = -uy;
+        const ny = ux;
+
+        const azOut = (Math.atan2(ux, uy) * 180 / Math.PI + 360) % 360;
+        const azIn = (azOut + 180) % 360;
+        const hueOut = azimuthToExpectedHue(azOut);
+        const hueIn = azimuthToExpectedHue(azIn);
+
+        const outAllowed = atFromNode ? seg.attributes.fwdDirection : seg.attributes.revDirection;
+        const inAllowed = atFromNode ? seg.attributes.revDirection : seg.attributes.fwdDirection;
+
+        let hits = 0;
+        const maxDist = Math.min(12, Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y));
+        const sampleDists = [maxDist * 0.25, maxDist * 0.55, maxDist * 0.85];
+        const halfCor = Math.min(6, settings.corridorMeters);
+
+        for (const d of sampleDists) {
+            const cx = pStart.x + ux * d;
+            const cy = pStart.y + uy * d;
+            for (let lat = -halfCor; lat <= halfCor; lat += 1.0) {
+                const hsv = getPixelHsvFromTiles(loadedTiles, cx + nx * lat, cy + ny * lat);
+                if (!hsv || hsv.s < 0.25 || hsv.v < 0.18) continue;
+                if ((outAllowed && angleDiff(hsv.h, hueOut) <= settings.hueTolerance) ||
+                    (inAllowed && angleDiff(hsv.h, hueIn) <= settings.hueTolerance)) {
+                    hits++;
+                }
+            }
+        }
+        return hits;
+    }
+
+    function buildAutoScanChains(normalSegs, loadedTiles, rbNodesSet) {
+        if (normalSegs.length === 0) return [];
+
+        const nodeToEnds = new Map();
+        for (const seg of normalSegs) {
+            const fNode = seg.attributes.fromNodeID;
+            const tNode = seg.attributes.toNodeID;
+            if (fNode != null && !rbNodesSet.has(fNode)) {
+                if (!nodeToEnds.has(fNode)) nodeToEnds.set(fNode, []);
+                nodeToEnds.get(fNode).push({ seg, atFromNode: true });
+            }
+            if (tNode != null && !rbNodesSet.has(tNode)) {
+                if (!nodeToEnds.has(tNode)) nodeToEnds.set(tNode, []);
+                nodeToEnds.get(tNode).push({ seg, atFromNode: false });
+            }
+        }
+
+        const links = new Map();
+        const densityCache = new Map();
+        const getEndDensity = (end) => {
+            const key = `${end.seg.attributes.id}:${end.atFromNode ? 'f' : 't'}`;
+            if (!densityCache.has(key)) {
+                densityCache.set(key, estimateEndGpsDensity(end.seg, end.atFromNode, loadedTiles));
+            }
+            return densityCache.get(key);
+        };
+
+        for (const ends of nodeToEnds.values()) {
+            if (ends.length < 2) continue;
+
+            const candidates = [];
+            for (let i = 0; i < ends.length; i++) {
+                for (let j = i + 1; j < ends.length; j++) {
+                    const a = ends[i];
+                    const b = ends[j];
+                    if (a.seg === b.seg) continue;
+
+                    const aTwo = !!(a.seg.attributes.fwdDirection && a.seg.attributes.revDirection);
+                    const bTwo = !!(b.seg.attributes.fwdDirection && b.seg.attributes.revDirection);
+                    if (aTwo !== bTwo) continue;
+
+                    if (!aTwo) {
+                        const aFlowsOut = a.atFromNode ? a.seg.attributes.fwdDirection : a.seg.attributes.revDirection;
+                        const bFlowsOut = b.atFromNode ? b.seg.attributes.fwdDirection : b.seg.attributes.revDirection;
+                        if (aFlowsOut === bFlowsOut) continue;
+                    }
+
+                    const vA = getSegmentExitVector(a.seg, a.atFromNode);
+                    const vB = getSegmentExitVector(b.seg, b.atFromNode);
+                    if (!vA || !vB) continue;
+
+                    const dot = -(vA.x * vB.x + vA.y * vB.y);
+                    const clamped = Math.max(-1, Math.min(1, dot));
+                    const turnAngleDeg = Math.acos(clamped) * 180 / Math.PI;
+                    if (turnAngleDeg > MAX_CHAIN_TURN_ANGLE_DEG) continue;
+
+                    let score = -turnAngleDeg * 2.5;
+                    if (a.seg.attributes.primaryStreetID != null &&
+                        a.seg.attributes.primaryStreetID === b.seg.attributes.primaryStreetID) {
+                        score += 1000;
+                    }
+                    if (a.seg.attributes.roadType === b.seg.attributes.roadType) {
+                        score += 300;
+                    }
+                    if (ends.length > 2) {
+                        score += (getEndDensity(a) + getEndDensity(b)) * 12;
+                    }
+
+                    candidates.push({ a, b, score });
+                }
+            }
+
+            candidates.sort((x, y) => y.score - x.score);
+            const used = new Set();
+            for (const c of candidates) {
+                const keyA = `${c.a.seg.attributes.id}:${c.a.atFromNode ? 'f' : 't'}`;
+                const keyB = `${c.b.seg.attributes.id}:${c.b.atFromNode ? 'f' : 't'}`;
+                if (used.has(keyA) || used.has(keyB)) continue;
+                used.add(keyA);
+                used.add(keyB);
+                links.set(keyA, { seg: c.b.seg, atFromNode: c.b.atFromNode });
+                links.set(keyB, { seg: c.a.seg, atFromNode: c.a.atFromNode });
+            }
+        }
+
+        const visitedSegs = new Set();
+        const chains = [];
+
+        const buildChainFrom = (startSeg, startAtFrom) => {
+            const chain = [];
+            let currSeg = startSeg;
+            let enteredAtFrom = startAtFrom;
+
+            while (currSeg && !visitedSegs.has(currSeg.attributes.id)) {
+                visitedSegs.add(currSeg.attributes.id);
+                const reversed = !enteredAtFrom;
+                chain.push({ seg: currSeg, reversed });
+
+                const exitKey = `${currSeg.attributes.id}:${enteredAtFrom ? 't' : 'f'}`;
+                const next = links.get(exitKey);
+                if (!next) break;
+                currSeg = next.seg;
+                enteredAtFrom = next.atFromNode;
+            }
+            return chain;
+        };
+
+        for (const seg of normalSegs) {
+            const id = seg.attributes.id;
+            if (visitedSegs.has(id)) continue;
+            const hasF = links.has(`${id}:f`);
+            const hasT = links.has(`${id}:t`);
+            if (!hasF || !hasT) {
+                const startAtFrom = !hasF;
+                const ch = buildChainFrom(seg, startAtFrom);
+                if (ch.length > 0) chains.push(ch);
+            }
+        }
+
+        for (const seg of normalSegs) {
+            if (visitedSegs.has(seg.attributes.id)) continue;
+            const ch = buildChainFrom(seg, true);
+            if (ch.length > 0) chains.push(ch);
+        }
+
+        return chains;
+    }
+
     function cloneLine(line) {
         return {
             ...line,
@@ -1461,21 +1673,6 @@
         const chainStartNodeID = firstItem.reversed ? firstItem.seg.attributes.toNodeID : firstItem.seg.attributes.fromNodeID;
         const chainEndNodeID = lastItem.reversed ? lastItem.seg.attributes.fromNodeID : lastItem.seg.attributes.toNodeID;
 
-        function getPixelHsvAt(x, y) {
-            for (const t of loadedTiles) {
-                if (x >= t.bounds.left && x <= t.bounds.right && y >= t.bounds.bottom && y <= t.bounds.top) {
-                    const px = Math.floor(((x - t.bounds.left) / (t.bounds.right - t.bounds.left)) * t.width);
-                    const py = Math.floor(((t.bounds.top - y) / (t.bounds.top - t.bounds.bottom)) * t.height);
-                    if (px < 0 || px >= t.width || py < 0 || py >= t.height) return null;
-                    const idx = (py * t.width + px) * 4;
-                    const a = t.data[idx + 3];
-                    if (a < 80) return null;
-                    return rgbToHsv(t.data[idx], t.data[idx + 1], t.data[idx + 2]);
-                }
-            }
-            return null;
-        }
-
         const allSlicesFwd = [];
         const allSlicesRev = [];
         let hasTwoWay = false;
@@ -1523,7 +1720,7 @@
                         const sx = cx + nx * latOffset + ux * lonOffset;
                         const sy = cy + ny * latOffset + uy * lonOffset;
 
-                        const hsv = getPixelHsvAt(sx, sy);
+                        const hsv = getPixelHsvFromTiles(loadedTiles, sx, sy);
                         if (!hsv || hsv.s < 0.25 || hsv.v < 0.18) continue;
 
                         if (sub.fwdAllowed && angleDiff(hsv.h, hueFwd) <= settings.hueTolerance) {
@@ -1678,7 +1875,7 @@
                     oneWayFwdSlices.push({ ...rawF, allowed: true });
                     oneWayRevSlices.push({ ...rawR, offset: null, allowed: false });
                 } else if (rawR.allowed) {
-                    avgSlices.push({ cx: rawR.cx, cy: rawR.cy, nx: rawR.nx, ny: rawR.ny, offset: null, density: 0, hasRaw: false, allowed: false });
+                    avgSlices.push({ cx: rawF.cx, cy: rawF.cy, nx: rawF.nx, ny: rawF.ny, offset: null, density: 0, hasRaw: false, allowed: false });
                     oneWayFwdSlices.push({ ...rawF, offset: null, allowed: false });
                     oneWayRevSlices.push({ ...rawR, allowed: true });
                 } else {
@@ -1825,7 +2022,7 @@
         }
     }
 
-    // --- Режим 2: Авто-скан всех видимых дорог ---
+    // --- Режим 2: Авто-скан всех видимых дорог с гибридной склейкой в цепочки ---
     async function runAutoScan() {
         if (isRunning) return;
         isRunning = true;
@@ -1889,6 +2086,7 @@
             const normalSegs = [];
             const visibleJunctionIds = new Set();
             const rbNodeToPoly = new Map();
+            const allRbNodes = new Set();
 
             for (const seg of visibleSegs) {
                 if (seg.attributes.junctionID != null) {
@@ -1910,6 +2108,10 @@
                 }
 
                 for (const rbSegs of rbMap.values()) {
+                    for (const seg of rbSegs) {
+                        if (seg.attributes.fromNodeID != null) allRbNodes.add(seg.attributes.fromNodeID);
+                        if (seg.attributes.toNodeID != null) allRbNodes.add(seg.attributes.toNodeID);
+                    }
                     const rbChain = orderSegmentsList(rbSegs);
                     const closedLoop = isChainClosedLoop(rbChain);
                     const res = computeChainLines(rbChain, loadedTiles, closedLoop);
@@ -1926,11 +2128,15 @@
                 }
             }
 
-            for (let i = 0; i < normalSegs.length; i++) {
-                const res = computeChainLines([{ seg: normalSegs[i], reversed: false }], loadedTiles, false);
+            const autoChains = buildAutoScanChains(normalSegs, loadedTiles, allRbNodes);
+
+            for (let i = 0; i < autoChains.length; i++) {
+                const ch = autoChains[i];
+                const closedLoop = isChainClosedLoop(ch);
+                const res = computeChainLines(ch, loadedTiles, closedLoop);
                 allLinesTwo.push(...res.two);
                 allLinesAvg.push(...res.avg);
-                if (i % 8 === 7) await sleep(0);
+                if (i % 6 === 5) await sleep(0);
             }
 
             snapIntersections(allLinesTwo, rbNodeToPoly);
