@@ -14,6 +14,10 @@
 > * All lines are generated **strictly from Waze GPS point data** (color-coded directional arrows).
 > * On roads with **insufficient GPS points** (low traffic, new roads, or GPS signal reflections in dense urban areas), the generated line may be inaccurate or shifted. In such cases, **always rely on satellite or aerial imagery** instead.
 
+| **Example of automatic scanning** | **Segment sequence** | **Single segment** |
+| :---: | :---: | :---: |
+| <a href="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_autoscan.png"><img src="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_autoscan.png" width="100%"></a> | <a href="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_chain.png"><img src="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_chain.png" width="100%"></a> | <a href="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_single.png"><img src="https://raw.githubusercontent.com/Autotourist/WME-GPS-Centerline/2770241840ddac54225b48a5b34ca06fb61e4b3f/WME_GCL_single.png" width="100%"></a> |
+
 ### 📥 Installation
 
 1. Install a userscript manager such as [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/).
