@@ -100,7 +100,6 @@
 ### 📄 License & Author
 
 * **Author:** [Autotourist](https://github.com/Autotourist)
-* **Version:** `2026.12.10.6`
 * **License:** [GNU General Public License v3.0 or later (GPL-3.0-or-later)](https://www.gnu.org/licenses/gpl-3.0.html)
 
 ---
@@ -198,5 +197,4 @@
 ### 📄 Лицензия и автор
 
 * **Автор:** [Autotourist](https://github.com/Autotourist)
-* **Версия:** `2026.12.10.6`
 * **Лицензия:** [GNU General Public License v3.0 или выше (GPL-3.0-or-later)](https://www.gnu.org/licenses/gpl-3.0.html)
